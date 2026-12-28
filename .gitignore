@@ -1,0 +1,13 @@
+bin/
+data/
+*.wal
+*.wal.jsonl
+*.key
+*.seed
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+coverage.out
+*.test
+.DS_Store
