@@ -18,3 +18,17 @@ jobs:
         run: go vet ./...
       - name: Test with Race Detector
         run: go test -race -cover -v ./...
+      - name: Build Gateway Binary
+        run: go build -o /tmp/x402-gateway ./cmd/gateway
+
+  python-agent-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r python_agent/requirements.txt pytest
+      - name: Run Python MCP Buyer Agent & SpendGuard tests
+        run: PYTHONPATH=python_agent/src pytest -v python_agent/tests
