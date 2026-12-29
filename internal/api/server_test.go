@@ -16,6 +16,7 @@ import (
 
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/fixed"
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/session"
+	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/solana"
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/wal"
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/x402"
 )
@@ -132,4 +133,124 @@ func doReq(t *testing.T, h http.Handler, method, path string, body any, xPay str
 		t.Fatalf("%s %s: expected %d, got %d (%s)", method, path, want, rec.Code, rec.Body.String())
 	}
 	return rec
+}
+
+func TestSolanaUSDGHTTP402To200DirectFlow(t *testing.T) {
+	merchantOwner := solana.EncodeBase58(bytes.Repeat([]byte{0x11}, 32))
+	merchantATA := solana.EncodeBase58(bytes.Repeat([]byte{0x22}, 32))
+	txSig := solana.EncodeBase58(bytes.Repeat([]byte{0x33}, 64))
+
+	var lastMemo string
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"slot": 350009999,
+				"transaction": map[string]any{
+					"message": map[string]any{
+						"accountKeys": []string{merchantATA},
+						"instructions": []map[string]any{
+							{"programId": solana.MemoProgramV2ID, "parsed": "x402:" + lastMemo},
+						},
+					},
+				},
+				"meta": map[string]any{
+					"err":              nil,
+					"preTokenBalances": []any{},
+					"postTokenBalances": []map[string]any{
+						{
+							"accountIndex": 0,
+							"mint":         solana.DevnetUSDGMint,
+							"owner":        merchantOwner,
+							"programId":    solana.Token2022ProgramID,
+							"uiTokenAmount": map[string]any{
+								"amount":   "2500000",
+								"decimals": 6,
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer rpcSrv.Close()
+
+	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	agentPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	clk := &session.FakeClock{Current: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)}
+	mgr := session.NewManager(rootPub, clk, 64)
+	rw, err := wal.Open(filepath.Join(t.TempDir(), "sol_api.wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rw.Close() })
+
+	eng, err := x402.NewEngine(x402.Config{
+		Sessions:     mgr,
+		WAL:          rw,
+		Verifier:     solana.NewVerifier([]string{rpcSrv.URL}, rpcSrv.Client()),
+		Clock:        clk,
+		Network:      "solana:devnet",
+		Asset:        "USDG",
+		MintAddr:     solana.DevnetUSDGMint,
+		TokenProgram: solana.Token2022ProgramID,
+		Merchant:     "alpha.inst",
+		PayToAddr:    merchantOwner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewServer(mgr, eng, 2_500_000).Handler()
+
+	// 1. Register USDG session mandate.
+	m, _ := session.SignMandate(rootPriv, session.SessionMandate{
+		SessionID:          "s_sol_api",
+		AgentID:            "buyer_sol",
+		AgentPubKeyHex:     hex.EncodeToString(agentPub),
+		Asset:              "USDG",
+		MaxPerCallMicros:   fixed.USD(5),
+		Rolling1hCapMicros: fixed.USD(20),
+		Rolling24hCapMicro: fixed.USD(50),
+		AllowedMerchants:   []string{"alpha.inst"},
+		AllowedPayToAddrs:  []string{merchantOwner},
+		ExpiresAtUnix:      clk.Now().Add(24 * time.Hour).Unix(),
+	})
+	doReq(t, h, http.MethodPost, "/v1/sessions", m, "", http.StatusCreated)
+
+	// 2. Unpaid request emits HTTP 402 USDG challenge.
+	r402 := doReq(t, h, http.MethodGet, "/v1/market/institutional-alpha", nil, "", http.StatusPaymentRequired)
+	var chl x402.PaymentChallenge
+	if err := json.Unmarshal(r402.Body.Bytes(), &chl); err != nil {
+		t.Fatal(err)
+	}
+	if chl.Asset != "USDG" || chl.MintAddr != solana.DevnetUSDGMint || chl.TokenProgram != solana.Token2022ProgramID {
+		t.Fatalf("unexpected USDG challenge: %+v", chl)
+	}
+	lastMemo = chl.MemoDigestHex
+
+	// 3. Submit SOLANA_DIRECT proof -> 200 OK with signed X-Payment-Receipt.
+	proofBytes, _ := json.Marshal(x402.PaymentProof{
+		Mode:        x402.ModeSolanaDirect,
+		ChallengeID: chl.ChallengeID,
+		SessionID:   "s_sol_api",
+		TxHash:      txSig,
+	})
+	r200 := doReq(t, h, http.MethodGet, "/v1/market/institutional-alpha", nil, base64.StdEncoding.EncodeToString(proofBytes), http.StatusOK)
+	if r200.Header().Get("X-Payment-Receipt") == "" {
+		t.Fatalf("expected X-Payment-Receipt header")
+	}
+
+	// 4. Replaying same signature against a fresh challenge returns 409 Conflict.
+	r402b := doReq(t, h, http.MethodGet, "/v1/market/institutional-alpha", nil, "", http.StatusPaymentRequired)
+	var chl2 x402.PaymentChallenge
+	_ = json.Unmarshal(r402b.Body.Bytes(), &chl2)
+	lastMemo = chl2.MemoDigestHex
+	replayBytes, _ := json.Marshal(x402.PaymentProof{
+		Mode:        x402.ModeSolanaDirect,
+		ChallengeID: chl2.ChallengeID,
+		SessionID:   "s_sol_api",
+		TxHash:      txSig,
+	})
+	doReq(t, h, http.MethodGet, "/v1/market/institutional-alpha", nil, base64.StdEncoding.EncodeToString(replayBytes), http.StatusConflict)
 }

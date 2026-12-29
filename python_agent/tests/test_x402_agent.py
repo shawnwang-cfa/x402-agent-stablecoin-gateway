@@ -74,6 +74,16 @@ def test_spend_guard_blocks_prompt_injection_and_overbudget() -> None:
         )
     assert exc3.value.code == "UNTRUSTED_MERCHANT"
 
+    guard.inspect_challenge(
+        {"merchant": "alpha-api.institutional.local", "pay_to_addr": "rMerchantOK", "asset": "USDG", "amount_micros": 250_000}
+    )
+
+    with pytest.raises(SpendGuardViolation) as exc4:
+        guard.inspect_challenge(
+            {"merchant": "alpha-api.institutional.local", "pay_to_addr": "rMerchantOK", "asset": "DOGE", "amount_micros": 100_000}
+        )
+    assert exc4.value.code == "UNSUPPORTED_ASSET"
+
 
 def test_mcp_and_onchain_proof_artifact() -> None:
     listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()

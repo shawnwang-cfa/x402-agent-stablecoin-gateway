@@ -54,7 +54,7 @@ type SessionMandate struct {
 	SessionID          string         `json:"session_id"`
 	AgentID            string         `json:"agent_id"`
 	AgentPubKeyHex     string         `json:"agent_pubkey_hex"`
-	Asset              string         `json:"asset"` // RLUSD | USDC
+	Asset              string         `json:"asset"` // RLUSD | USDC | USDG | PYUSD
 	MaxPerCallMicros   fixed.MicroUSD `json:"max_per_call_micros"`
 	Rolling1hCapMicros fixed.MicroUSD `json:"rolling_1h_cap_micros"`
 	Rolling24hCapMicro fixed.MicroUSD `json:"rolling_24h_cap_micros"`
@@ -112,7 +112,9 @@ func VerifyMandate(rootPub ed25519.PublicKey, m SessionMandate) error {
 	if m.SessionID == "" || m.AgentID == "" || m.AgentPubKeyHex == "" {
 		return fmt.Errorf("%w: missing session_id, agent_id, or agent_pubkey_hex", ErrInvalidMandate)
 	}
-	if m.Asset != "RLUSD" && m.Asset != "USDC" {
+	switch strings.ToUpper(m.Asset) {
+	case "RLUSD", "USDC", "USDG", "PYUSD":
+	default:
 		return fmt.Errorf("%w: unsupported asset %q", ErrInvalidMandate, m.Asset)
 	}
 	if m.MaxPerCallMicros <= 0 || m.Rolling1hCapMicros < m.MaxPerCallMicros || m.Rolling24hCapMicro < m.Rolling1hCapMicros {
@@ -318,7 +320,7 @@ func (m *Manager) CheckAndDebit(sessionID, asset, merchant, payToAddr string, am
 	if entry.mandate.ExpiresAtUnix <= nowUnix {
 		return ErrSessionExpired
 	}
-	if strings.ToUpper(asset) != entry.mandate.Asset {
+	if strings.ToUpper(asset) != strings.ToUpper(entry.mandate.Asset) {
 		return ErrAssetMismatch
 	}
 	if len(entry.allowedMerch) > 0 {

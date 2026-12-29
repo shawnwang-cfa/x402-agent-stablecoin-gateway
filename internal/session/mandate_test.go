@@ -175,3 +175,50 @@ func TestConcurrentShardedSessionDebits(t *testing.T) {
 		t.Fatalf("expected %d approved debits, got %d", numSessions*10, approved)
 	}
 }
+
+func TestMandateSolanaAssetsAndRejection(t *testing.T) {
+	rootPub, rootPriv := makeKeyPair(t)
+	agentPub, _ := makeKeyPair(t)
+	clk := &FakeClock{Current: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)}
+	mgr := NewManager(rootPub, clk, 64)
+
+	for _, asset := range []string{"USDG", "PYUSD", "usdg"} {
+		sessID := "sess_" + asset
+		m, err := SignMandate(rootPriv, SessionMandate{
+			SessionID:          sessID,
+			AgentID:            "agent_sol",
+			AgentPubKeyHex:     hex.EncodeToString(agentPub),
+			Asset:              asset,
+			MaxPerCallMicros:   fixed.USD(5),
+			Rolling1hCapMicros: fixed.USD(10),
+			Rolling24hCapMicro: fixed.USD(20),
+			ExpiresAtUnix:      clk.Now().Add(24 * time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Register(m); err != nil {
+			t.Fatalf("expected asset %q mandate registration to succeed, got %v", asset, err)
+		}
+		if err := mgr.CheckAndDebit(sessID, asset, "alpha.inst", "SolMerchant", fixed.USD(1)); err != nil {
+			t.Fatalf("expected asset %q debit to succeed, got %v", asset, err)
+		}
+	}
+
+	bad, err := SignMandate(rootPriv, SessionMandate{
+		SessionID:          "sess_bad",
+		AgentID:            "agent_sol",
+		AgentPubKeyHex:     hex.EncodeToString(agentPub),
+		Asset:              "DOGE",
+		MaxPerCallMicros:   fixed.USD(5),
+		Rolling1hCapMicros: fixed.USD(10),
+		Rolling24hCapMicro: fixed.USD(20),
+		ExpiresAtUnix:      clk.Now().Add(24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Register(bad); !errors.Is(err, ErrInvalidMandate) {
+		t.Fatalf("expected ErrInvalidMandate for DOGE, got %v", err)
+	}
+}

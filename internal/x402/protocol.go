@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,8 +24,9 @@ const (
 	// RLUSDCurrencyHex is the standard 160-bit XRPL hex encoding for ASCII "RLUSD".
 	RLUSDCurrencyHex = "524C555344000000000000000000000000000000"
 
-	ModeXRPLDirect  = "XRPL_DIRECT"
-	ModeMicropayTab = "MICROPAY_TAB"
+	ModeXRPLDirect   = "XRPL_DIRECT"
+	ModeSolanaDirect = "SOLANA_DIRECT"
+	ModeMicropayTab  = "MICROPAY_TAB"
 )
 
 var (
@@ -45,6 +47,9 @@ type PaymentChallenge struct {
 	Asset         string         `json:"asset"`
 	CurrencyHex   string         `json:"currency_hex"`
 	IssuerAddr    string         `json:"issuer_addr"`
+	MintAddr      string         `json:"mint_addr,omitempty"`
+	TokenProgram  string         `json:"token_program,omitempty"`
+	ReferenceKey  string         `json:"reference_key,omitempty"`
 	PayToAddr     string         `json:"pay_to_addr"`
 	AmountMicros  fixed.MicroUSD `json:"amount_micros"`
 	Network       string         `json:"network"`
@@ -133,14 +138,17 @@ type NetSettlementInstruction struct {
 	PayToAddr       string         `json:"pay_to_addr"`
 	Asset           string         `json:"asset"`
 	CurrencyHex     string         `json:"currency_hex"`
+	MintAddr        string         `json:"mint_addr,omitempty"`
+	TokenProgram    string         `json:"token_program,omitempty"`
+	Network         string         `json:"network,omitempty"`
 	CallsNetted     uint64         `json:"calls_netted"`
 	NetAmountMicros fixed.MicroUSD `json:"net_amount_micros"`
 	MemoDigestHex   string         `json:"memo_digest_hex"`
 	TxSavedCount    uint64         `json:"tx_saved_count"`
 }
 
-// Engine coordinates HTTP 402 challenges, dual settlement verification (XRPL_DIRECT and
-// MICROPAY_TAB), replay-safe WAL persistence, and signed receipts.
+// Engine coordinates HTTP 402 challenges, dual settlement verification (XRPL_DIRECT or
+// SOLANA_DIRECT, plus MICROPAY_TAB), replay-safe WAL persistence, and signed receipts.
 type Engine struct {
 	mu           sync.Mutex
 	sessions     *session.Manager
@@ -150,28 +158,38 @@ type Engine struct {
 	gatewayPriv  ed25519.PrivateKey
 	gatewayPub   ed25519.PublicKey
 	issuerAddr   string
+	mintAddr     string
+	tokenProgram string
+	asset        string
+	currencyHex  string
+	directMode   string
 	merchant     string
 	payToAddr    string
 	network      string
 	challenges   map[string]PaymentChallenge
 	tabs         map[string]*MicropayTab
 
-	challengesIssued  atomic.Int64
-	directSettled     atomic.Int64
-	vouchersVerified  atomic.Int64
-	replayBlocks      atomic.Int64
+	challengesIssued atomic.Int64
+	directSettled    atomic.Int64
+	vouchersVerified atomic.Int64
+	replayBlocks     atomic.Int64
 }
 
 type Config struct {
-	Sessions    *session.Manager
-	WAL         *wal.ReplayWAL
-	Verifier    ChainVerifier
-	Clock       session.Clock
-	GatewayPriv ed25519.PrivateKey
-	IssuerAddr  string
-	Merchant    string
-	PayToAddr   string
-	Network     string
+	Sessions     *session.Manager
+	WAL          *wal.ReplayWAL
+	Verifier     ChainVerifier
+	Clock        session.Clock
+	GatewayPriv  ed25519.PrivateKey
+	IssuerAddr   string
+	MintAddr     string
+	TokenProgram string
+	Asset        string
+	CurrencyHex  string
+	DirectMode   string
+	Merchant     string
+	PayToAddr    string
+	Network      string
 }
 
 func NewEngine(cfg Config) (*Engine, error) {
@@ -192,19 +210,45 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if net == "" {
 		net = "xrpl:testnet"
 	}
+	isSolana := strings.HasPrefix(strings.ToLower(net), "solana:")
+	asset := strings.ToUpper(strings.TrimSpace(cfg.Asset))
+	if asset == "" {
+		if isSolana {
+			asset = "USDG"
+		} else {
+			asset = "RLUSD"
+		}
+	}
+	directMode := strings.TrimSpace(cfg.DirectMode)
+	if directMode == "" {
+		if isSolana {
+			directMode = ModeSolanaDirect
+		} else {
+			directMode = ModeXRPLDirect
+		}
+	}
+	currencyHex := cfg.CurrencyHex
+	if currencyHex == "" && !isSolana {
+		currencyHex = RLUSDCurrencyHex
+	}
 	return &Engine{
-		sessions:    cfg.Sessions,
-		replayWAL:   cfg.WAL,
-		verifier:    cfg.Verifier,
-		clock:       clk,
-		gatewayPriv: priv,
-		gatewayPub:  pub,
-		issuerAddr:  cfg.IssuerAddr,
-		merchant:    cfg.Merchant,
-		payToAddr:   cfg.PayToAddr,
-		network:     net,
-		challenges:  make(map[string]PaymentChallenge),
-		tabs:        make(map[string]*MicropayTab),
+		sessions:     cfg.Sessions,
+		replayWAL:    cfg.WAL,
+		verifier:     cfg.Verifier,
+		clock:        clk,
+		gatewayPriv:  priv,
+		gatewayPub:   pub,
+		issuerAddr:   cfg.IssuerAddr,
+		mintAddr:     cfg.MintAddr,
+		tokenProgram: cfg.TokenProgram,
+		asset:        asset,
+		currencyHex:  currencyHex,
+		directMode:   directMode,
+		merchant:     cfg.Merchant,
+		payToAddr:    cfg.PayToAddr,
+		network:      net,
+		challenges:   make(map[string]PaymentChallenge),
+		tabs:         make(map[string]*MicropayTab),
 	}, nil
 }
 
@@ -224,15 +268,17 @@ func (e *Engine) IssueChallenge(resourcePath string, payload []byte, amount fixe
 		ResourcePath:  resourcePath,
 		Merchant:      e.merchant,
 		PayloadSHA256: hex.EncodeToString(payloadHash[:]),
-		Asset:         "RLUSD",
-		CurrencyHex:   RLUSDCurrencyHex,
+		Asset:         e.asset,
+		CurrencyHex:   e.currencyHex,
 		IssuerAddr:    e.issuerAddr,
+		MintAddr:      e.mintAddr,
+		TokenProgram:  e.tokenProgram,
 		PayToAddr:     e.payToAddr,
 		AmountMicros:  amount,
 		Network:       e.network,
 		MemoDigestHex: ExpectedMemoDigest(id, resourcePath),
 		ExpiresAtUnix: e.clock.Now().Add(ttl).Unix(),
-		Modes:         []string{ModeXRPLDirect, ModeMicropayTab},
+		Modes:         []string{e.directMode, ModeMicropayTab},
 	}
 	e.mu.Lock()
 	e.challenges[id] = chl
@@ -258,7 +304,7 @@ func (e *Engine) OpenTab(sessionID string) (MicropayTab, error) {
 		SessionID: sessionID,
 		Merchant:  e.merchant,
 		PayToAddr: e.payToAddr,
-		Asset:     "RLUSD",
+		Asset:     e.asset,
 	}
 	e.mu.Lock()
 	e.tabs[tab.TabID] = tab
@@ -266,7 +312,7 @@ func (e *Engine) OpenTab(sessionID string) (MicropayTab, error) {
 	return *tab, nil
 }
 
-// VerifyAndSettle validates an X-Payment proof under either XRPL_DIRECT or MICROPAY_TAB mode.
+// VerifyAndSettle validates an X-Payment proof under direct settlement or MICROPAY_TAB mode.
 func (e *Engine) VerifyAndSettle(ctx context.Context, proof PaymentProof) (PaymentReceipt, error) {
 	e.mu.Lock()
 	chl, ok := e.challenges[proof.ChallengeID]
@@ -274,9 +320,12 @@ func (e *Engine) VerifyAndSettle(ctx context.Context, proof PaymentProof) (Payme
 	if !ok || chl.ExpiresAtUnix <= e.clock.Now().Unix() {
 		return PaymentReceipt{}, ErrChallengeNotFound
 	}
+	if len(chl.Modes) > 0 && !modeAllowed(chl.Modes, proof.Mode) {
+		return PaymentReceipt{}, fmt.Errorf("%w: %s", ErrUnsupportedMode, proof.Mode)
+	}
 
 	switch proof.Mode {
-	case ModeXRPLDirect:
+	case ModeXRPLDirect, ModeSolanaDirect:
 		return e.settleDirect(ctx, chl, proof)
 	case ModeMicropayTab:
 		return e.settleMicropayVoucher(chl, proof)
@@ -285,9 +334,18 @@ func (e *Engine) VerifyAndSettle(ctx context.Context, proof PaymentProof) (Payme
 	}
 }
 
+func modeAllowed(allowed []string, target string) bool {
+	for _, m := range allowed {
+		if m == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) settleDirect(ctx context.Context, chl PaymentChallenge, proof PaymentProof) (PaymentReceipt, error) {
 	if proof.TxHash == "" {
-		return PaymentReceipt{}, fmt.Errorf("missing tx_hash for XRPL_DIRECT proof")
+		return PaymentReceipt{}, fmt.Errorf("missing tx_hash for %s proof", proof.Mode)
 	}
 	if e.replayWAL != nil && e.replayWAL.HasTx(proof.TxHash) {
 		e.replayBlocks.Add(1)
@@ -297,7 +355,7 @@ func (e *Engine) settleDirect(ctx context.Context, chl PaymentChallenge, proof P
 		return PaymentReceipt{}, err
 	}
 	if e.verifier == nil {
-		return PaymentReceipt{}, fmt.Errorf("no XRPL chain verifier configured")
+		return PaymentReceipt{}, fmt.Errorf("no chain verifier configured for %s", proof.Mode)
 	}
 	if err := e.verifier.VerifyDirectPayment(ctx, proof.TxHash, chl); err != nil {
 		return PaymentReceipt{}, err
@@ -393,7 +451,10 @@ func (e *Engine) CloseAndPrepareNetSettlement(tabID string) (NetSettlementInstru
 		SessionID:       tab.SessionID,
 		PayToAddr:       tab.PayToAddr,
 		Asset:           tab.Asset,
-		CurrencyHex:     RLUSDCurrencyHex,
+		CurrencyHex:     e.currencyHex,
+		MintAddr:        e.mintAddr,
+		TokenProgram:    e.tokenProgram,
+		Network:         e.network,
 		CallsNetted:     tab.CallCount,
 		NetAmountMicros: tab.CumulativeMicros,
 		MemoDigestHex:   ExpectedMemoDigest(tab.TabID, "x402/tab-net"),

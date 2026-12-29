@@ -42,7 +42,7 @@ class SpendGuard:
         amount = int(challenge.get("amount_micros", 0))
         asset = str(challenge.get("asset", "")).upper()
 
-        if asset not in {"RLUSD", "USDC"}:
+        if asset not in {"RLUSD", "USDC", "USDG", "PYUSD"}:
             raise SpendGuardViolation("UNSUPPORTED_ASSET", f"Rejected challenge asset '{asset}'.")
         if self.allowed_merchants and merchant not in {m.lower() for m in self.allowed_merchants}:
             raise SpendGuardViolation("UNTRUSTED_MERCHANT", f"Merchant '{merchant}' not in agent allowlist.")

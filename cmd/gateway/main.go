@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/api"
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/session"
+	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/solana"
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/wal"
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/x402"
 	"github.com/shawnwang-cfa/x402-agent-stablecoin-gateway/internal/xrpl"
@@ -26,9 +28,7 @@ func main() {
 
 	port := envOr("PORT", "8083")
 	walPath := envOr("WAL_PATH", "data/x402.wal")
-	rpcURL := envOr("XRPL_RPC_URL", xrpl.DefaultTestnetRPC)
-	issuerAddr := envOr("RLUSD_ISSUER_ADDR", "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De")
-	payToAddr := envOr("MERCHANT_PAY_TO", "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe")
+	chain := strings.ToLower(envOr("GATEWAY_CHAIN", "xrpl"))
 	merchant := envOr("MERCHANT_DOMAIN", "alpha-api.institutional.local")
 
 	rootPub, _, err := ed25519.GenerateKey(rand.Reader)
@@ -53,16 +53,54 @@ func main() {
 	defer rw.Close()
 
 	mgr := session.NewManager(rootPub, nil, session.DefaultShardCount)
-	verifier := xrpl.NewVerifier(rpcURL, nil)
-	eng, err := x402.NewEngine(x402.Config{
-		Sessions:   mgr,
-		WAL:        rw,
-		Verifier:   verifier,
-		IssuerAddr: issuerAddr,
-		Merchant:   merchant,
-		PayToAddr:  payToAddr,
-		Network:    "xrpl:testnet",
-	})
+
+	var (
+		engCfg   x402.Config
+		logAttrs []any
+	)
+	switch chain {
+	case "solana":
+		network := envOr("SOLANA_NETWORK", "solana:devnet")
+		asset := strings.ToUpper(envOr("SOLANA_ASSET", "USDG"))
+		rpcEndpoints := splitEndpoints(os.Getenv("SOLANA_RPC_URLS"), envOr("SOLANA_RPC_URL", solana.DefaultDevnetRPC))
+		mintAddr := envOr("SOLANA_MINT_ADDR", defaultSolanaMint(asset, network))
+		tokenProgram := envOr("SOLANA_TOKEN_PROGRAM", defaultSolanaTokenProgram(asset))
+		payToAddr := envOr("MERCHANT_PAY_TO", "")
+		verifier := solana.NewVerifier(rpcEndpoints, nil)
+		engCfg = x402.Config{
+			Sessions:     mgr,
+			WAL:          rw,
+			Verifier:     verifier,
+			Merchant:     merchant,
+			PayToAddr:    payToAddr,
+			Network:      network,
+			Asset:        asset,
+			MintAddr:     mintAddr,
+			TokenProgram: tokenProgram,
+			DirectMode:   x402.ModeSolanaDirect,
+		}
+		logAttrs = []any{"chain", "solana", "network", network, "asset", asset, "mint", mintAddr, "token_program", tokenProgram, "solana_rpcs", rpcEndpoints}
+	case "xrpl":
+		rpcURL := envOr("XRPL_RPC_URL", xrpl.DefaultTestnetRPC)
+		issuerAddr := envOr("RLUSD_ISSUER_ADDR", "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De")
+		payToAddr := envOr("MERCHANT_PAY_TO", "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe")
+		verifier := xrpl.NewVerifier(rpcURL, nil)
+		engCfg = x402.Config{
+			Sessions:   mgr,
+			WAL:        rw,
+			Verifier:   verifier,
+			IssuerAddr: issuerAddr,
+			Merchant:   merchant,
+			PayToAddr:  payToAddr,
+			Network:    "xrpl:testnet",
+		}
+		logAttrs = []any{"chain", "xrpl", "xrpl_rpc", rpcURL}
+	default:
+		logger.Error("unsupported GATEWAY_CHAIN (expected xrpl or solana)", "chain", chain)
+		os.Exit(1)
+	}
+
+	eng, err := x402.NewEngine(engCfg)
 	if err != nil {
 		logger.Error("failed initializing x402 engine", "error", err)
 		os.Exit(1)
@@ -82,7 +120,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		logger.Info("x402 agent stablecoin gateway listening", "addr", httpSrv.Addr, "xrpl_rpc", rpcURL)
+		attrs := append([]any{"addr", httpSrv.Addr}, logAttrs...)
+		logger.Info("x402 agent stablecoin gateway listening", attrs...)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "error", err)
 			os.Exit(1)
@@ -101,4 +140,49 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func splitEndpoints(csv, singleFallback string) []string {
+	raw := csv
+	if strings.TrimSpace(raw) == "" {
+		raw = singleFallback
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func defaultSolanaMint(asset, network string) string {
+	isMainnet := strings.Contains(strings.ToLower(network), "mainnet")
+	switch strings.ToUpper(asset) {
+	case "USDC":
+		if isMainnet {
+			return solana.MainnetUSDCMint
+		}
+		return solana.DevnetUSDCMint
+	case "PYUSD":
+		if isMainnet {
+			return solana.MainnetPYUSDMint
+		}
+		return ""
+	default: // USDG
+		if isMainnet {
+			return solana.MainnetUSDGMint
+		}
+		return solana.DevnetUSDGMint
+	}
+}
+
+func defaultSolanaTokenProgram(asset string) string {
+	switch strings.ToUpper(asset) {
+	case "USDG", "PYUSD":
+		return solana.Token2022ProgramID
+	default:
+		return solana.SPLTokenProgramID
+	}
 }
